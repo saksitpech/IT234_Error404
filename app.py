@@ -133,7 +133,35 @@ def book_detail(book_id):
     if not book: abort(404)
     authors=query("SELECT a.* FROM Authors a JOIN Book_Authors ba ON ba.author_id=a.author_id WHERE ba.book_id=? ORDER BY ba.author_order",(book_id,))
     copies=query("SELECT bc.*,br.branch_name FROM Book_Copies bc JOIN Branches br ON br.branch_id=bc.branch_id WHERE bc.book_id=?",(book_id,))
-    return page("book",book["title"],"รายละเอียดหนังสือ",book=book,authors=authors,copies=copies)
+    available_copies = sum(1 for copy in copies if copy["copy_status"] == "available")
+    active_reservation = None
+    if session.get("role") == "member":
+        active_reservation = one("SELECT reservation_id,reservation_status FROM Reservations WHERE book_id=? AND member_id=? AND reservation_status IN ('waiting','ready') ORDER BY reservation_id DESC LIMIT 1",
+                                 (book_id, session.get("member_id")))
+    return page("book",book["title"],"รายละเอียดหนังสือ",book=book,authors=authors,copies=copies,
+                available_copies=available_copies,active_reservation=active_reservation)
+
+
+@app.post("/books/<int:book_id>/reserve")
+def reserve_book(book_id):
+    if session.get("role") != "member" or not session.get("member_id"):
+        flash("กรุณาเข้าสู่ระบบสมาชิกเพื่อจองหนังสือ", "error")
+        return redirect(url_for("login", role="member"))
+    book = one("SELECT book_id,title FROM Books WHERE book_id=?", (book_id,))
+    if not book: abort(404)
+    if one("SELECT copy_id FROM Book_Copies WHERE book_id=? AND copy_status='available' LIMIT 1", (book_id,)):
+        flash("หนังสือเล่มนี้มีสำเนาพร้อมยืมแล้ว ติดต่อสาขาห้องสมุดได้เลย", "success")
+        return redirect(url_for("book_detail", book_id=book_id))
+    active = one("SELECT reservation_id FROM Reservations WHERE book_id=? AND member_id=? AND reservation_status IN ('waiting','ready')",
+                 (book_id, session["member_id"]))
+    if active:
+        flash("คุณมีรายการจองหนังสือเล่มนี้อยู่แล้ว", "success")
+    else:
+        with connect() as db:
+            db.execute("INSERT INTO Reservations(book_id,member_id,reserved_at,reservation_status) VALUES(?,?,datetime('now'),'waiting')",
+                       (book_id, session["member_id"]))
+        flash("จองหนังสือเรียบร้อยแล้ว ตรวจสอบสถานะได้ในบัญชีของฉัน", "success")
+    return redirect(url_for("book_detail", book_id=book_id))
 
 
 @app.get("/authors/<int:author_id>")
@@ -196,13 +224,15 @@ def auth():
 def account():
     if session.get("role") == "staff":
         staff = one("SELECT * FROM Staff WHERE staff_id=?", (session.get("staff_id"),))
-        return page("account", "บัญชีเจ้าหน้าที่", "ข้อมูลบัญชีบรรณารักษ์", member=None, staff=staff, loans=[])
+        return page("account", "บัญชีเจ้าหน้าที่", "ข้อมูลบัญชีบรรณารักษ์", member=None, staff=staff, loans=[], reservations=[])
     if session.get("role") != "member" or not session.get("member_id"):
         return redirect(url_for("login", role="member"))
     member=one("SELECT * FROM Members WHERE member_id=?",(session["member_id"],))
     loans=query("""SELECT l.*,b.title,bc.barcode FROM Loans l JOIN Book_Copies bc ON bc.copy_id=l.copy_id JOIN Books b ON b.book_id=bc.book_id
         WHERE l.member_id=? ORDER BY l.loan_id DESC""",(session["member_id"],))
-    return page("account","บัญชีของฉัน","รายการยืมและข้อมูลสมาชิก",member=member,staff=None,loans=loans)
+    reservations=query("""SELECT r.*,b.title FROM Reservations r JOIN Books b ON b.book_id=r.book_id
+        WHERE r.member_id=? ORDER BY r.reservation_id DESC""",(session["member_id"],))
+    return page("account","บัญชีของฉัน","รายการยืมและข้อมูลสมาชิก",member=member,staff=None,loans=loans,reservations=reservations)
 
 
 @app.get("/logout")
